@@ -26,6 +26,13 @@ RabbitMQ Management UI: `http://localhost:15672` (`guest` / `guest`).
 PostgreSQL доступен с хоста на `localhost:5433`, внутри compose-сети сервисы
 используют `postgres:5432`.
 
+## Тесты
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest
+```
+
 ## Примеры
 
 Создать платеж:

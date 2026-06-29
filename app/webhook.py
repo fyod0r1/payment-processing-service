@@ -1,22 +1,11 @@
 import asyncio
 from datetime import datetime
-from decimal import Decimal
 from typing import Any
 
 import httpx
 
 from app.config import settings
 from app.models import Payment, PaymentStatus
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, PaymentStatus):
-        return value.value
-    return value
 
 
 def build_webhook_payload(payment: Payment) -> dict[str, Any]:
@@ -49,4 +38,3 @@ async def send_webhook_with_retry(payment: Payment, attempts: int = 3) -> None:
 
     if last_error is not None:
         raise last_error
-

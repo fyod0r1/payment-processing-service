@@ -30,7 +30,7 @@ services:
     build: .
     command: >
       sh -c "alembic upgrade head &&
-             uvicorn app.main:app --host 0.0.0.0 --port 8000"
+             uvicorn app.services.api.app:app --host 0.0.0.0 --port 8000"
     environment:
       API_KEY: change-me
       DATABASE_URL: postgresql+asyncpg://payments:payments@postgres:5432/payments
@@ -45,7 +45,7 @@ services:
 
   consumer:
     build: .
-    command: sh -c "python -m app.topology && faststream run app.consumer:app"
+    command: sh -c "python -m app.topology && faststream run app.services.payment_consumer.app:app"
     environment:
       API_KEY: change-me
       DATABASE_URL: postgresql+asyncpg://payments:payments@postgres:5432/payments
@@ -58,7 +58,7 @@ services:
 
   webhook-worker:
     build: .
-    command: python -m app.webhook_worker
+    command: python -m app.services.webhook_worker.app
     environment:
       DATABASE_URL: postgresql+asyncpg://payments:payments@postgres:5432/payments
       WEBHOOK_WORKER_POLL_INTERVAL_SECONDS: 1

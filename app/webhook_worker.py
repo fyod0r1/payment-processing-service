@@ -1,17 +1,11 @@
-import asyncio
-import contextlib
+from app.services.webhook_worker.app import main
 
-from app.services.webhook_deliveries import run_webhook_worker
-
-
-async def main() -> None:
-    stop_event = asyncio.Event()
-    try:
-        await run_webhook_worker(stop_event)
-    finally:
-        stop_event.set()
+__all__ = ["main"]
 
 
 if __name__ == "__main__":
+    import asyncio
+    import contextlib
+
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(main())

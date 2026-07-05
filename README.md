@@ -27,6 +27,20 @@ RabbitMQ Management UI: `http://localhost:15672` (`guest` / `guest`).
 PostgreSQL доступен с хоста на `localhost:5433`, внутри compose-сети сервисы
 используют `postgres:5432`.
 
+## Структура сервисов
+
+Проект хранит несколько runtime-процессов в одной кодовой базе, потому что это один
+bounded context `payment-processing-service` с общей схемой БД, миграциями и моделями.
+Границы процессов вынесены в явные entrypoint-пакеты:
+
+- `app.services.api.app` - FastAPI HTTP API.
+- `app.services.payment_consumer.app` - RabbitMQ/FastStream consumer платежей.
+- `app.services.webhook_worker.app` - worker доставки webhook.
+
+Общий код находится в `app.models`, `app.schemas`, `app.db`, `app.config`,
+`app.messaging`, `app.topology` и domain-service модулях в `app.services`.
+Подробное объяснение решения: `docs/architecture.md`.
+
 ## Тесты
 
 ```bash

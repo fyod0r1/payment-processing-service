@@ -1,8 +1,8 @@
 import pytest
 
-from app import consumer
 from app.messaging import PAYMENTS_DLX, PAYMENTS_RETRY_EXCHANGE
 from app.models import PaymentStatus
+from app.services.payment_consumer import app as consumer
 
 
 @pytest.mark.asyncio

@@ -1,59 +1,160 @@
 # Payment Processing Service
 
-Асинхронный сервис процессинга платежей на FastAPI, SQLAlchemy 2.0, PostgreSQL,
-RabbitMQ и FastStream.
+Asynchronous payment processing service built with FastAPI, SQLAlchemy 2.0,
+PostgreSQL, RabbitMQ, and FastStream.
 
-## Возможности
+## Original Assignment
 
-- `POST /api/v1/payments` создает платеж и возвращает `202 Accepted`.
-- `GET /api/v1/payments/{payment_id}` возвращает состояние платежа.
-- Защита всех endpoint через статический ключ `X-API-Key`.
-- Идемпотентность создания платежей через обязательный `Idempotency-Key`.
-- Outbox pattern: платеж и событие создаются в одной транзакции, отдельный publisher
-  доставляет событие в RabbitMQ.
-- Consumer обрабатывает очередь `payments.new`, эмулирует платежный шлюз, обновляет БД
-  и создает запись доставки webhook.
-- Отдельный webhook worker доставляет webhook, хранит попытки и финальный статус доставки.
-- Retry с экспоненциальной задержкой и DLQ `payments.failed` после 3 неуспешных попыток.
+The assignment was to build an asynchronous payment processing service.
 
-## Запуск
+The service had to expose an HTTP API for creating and reading payments. A
+created payment should not be processed inside the HTTP request. Instead, the
+API should accept the request, persist the payment, return `202 Accepted`, and
+let a background consumer process it later.
+
+Required payment fields:
+
+- unique payment ID;
+- amount as decimal;
+- currency: `RUB`, `USD`, or `EUR`;
+- description;
+- arbitrary JSON metadata;
+- status: `pending`, `succeeded`, or `failed`;
+- idempotency key from the request;
+- webhook URL for result notification;
+- timestamps.
+
+Required API:
+
+- `POST /api/v1/payments`
+  - accepts `Idempotency-Key` header;
+  - accepts amount, currency, description, metadata, and `webhook_url`;
+  - returns `202 Accepted`, `payment_id`, status, and `created_at`.
+- `GET /api/v1/payments/{payment_id}`
+  - returns the current payment state.
+
+Required asynchronous flow:
+
+1. Publish new payment work to RabbitMQ queue `payments.new`.
+2. Consumer receives the message.
+3. Consumer emulates payment gateway processing with a 2-5 second delay.
+4. Gateway emulation returns success about 90% of the time and failure about
+   10% of the time.
+5. Consumer updates payment status to `succeeded` or `failed`.
+6. Consumer sends a webhook to the stored webhook URL.
+7. Technical failures are retried.
+8. After 3 failed attempts, the message goes to a Dead Letter Queue.
+
+Required technical topics:
+
+- Outbox pattern;
+- idempotency key support;
+- Dead Letter Queue after retries;
+- API protection with `X-API-Key`;
+- FastAPI and Pydantic v2;
+- SQLAlchemy 2.0 async ORM;
+- PostgreSQL;
+- RabbitMQ with FastStream;
+- Alembic migrations;
+- Docker and Docker Compose with `postgres`, `rabbitmq`, `api`, and `consumer`;
+- README documentation.
+
+## Features
+
+- `POST /api/v1/payments` creates a payment and returns `202 Accepted`.
+- `GET /api/v1/payments/{payment_id}` returns the current payment state.
+- API endpoints are protected with `X-API-Key`.
+- `Idempotency-Key` prevents duplicate payment creation.
+- Reusing the same idempotency key with a different payload returns `409 Conflict`.
+- The API writes the payment and outbox event in one DB transaction.
+- The consumer reads `payments.new`, emulates gateway processing, updates payment
+  status, sends the webhook, and uses RabbitMQ retry/DLQ on technical failures.
+
+## Run
 
 ```bash
 docker compose up --build
 ```
 
-API будет доступен на `http://localhost:8000`.
-RabbitMQ Management UI: `http://localhost:15672` (`guest` / `guest`).
-PostgreSQL доступен с хоста на `localhost:5433`, внутри compose-сети сервисы
-используют `postgres:5432`.
+Services:
 
-## Структура сервисов
+- `postgres`
+- `rabbitmq`
+- `api`
+- `consumer`
 
-Проект хранит несколько runtime-процессов в одной кодовой базе, потому что это один
-bounded context `payment-processing-service` с общей схемой БД, миграциями и моделями.
-Границы процессов вынесены в явные entrypoint-пакеты:
+API: `http://localhost:8000`
+RabbitMQ Management UI: `http://localhost:15672` (`guest` / `guest`)
+PostgreSQL from host: `localhost:5433`
+
+## Service Structure
+
+The project is one bounded context with explicit runtime entrypoints:
 
 - `app.services.api.app` - FastAPI HTTP API.
-- `app.services.payment_consumer.app` - RabbitMQ/FastStream consumer платежей.
-- `app.services.webhook_worker.app` - worker доставки webhook.
+- `app.services.payment_consumer.app` - RabbitMQ/FastStream payment consumer.
 
-Общий код находится в `app.models`, `app.schemas`, `app.db`, `app.config`,
-`app.messaging`, `app.topology` и domain-service модулях в `app.services`.
-Подробное объяснение решения: `docs/architecture.md`.
+Compatibility wrappers remain for older imports:
 
-## Тесты
+- `app.main`
+- `app.consumer`
+
+Shared code lives in `app.models`, `app.schemas`, `app.db`, `app.config`,
+`app.messaging`, `app.topology`, and domain services under `app.services`.
+
+## Architecture
+
+On payment creation, the API stores a `payments` row and an `outbox` row in the
+same transaction. The outbox publisher publishes `payment.created` to RabbitMQ
+with routing key `payments.new`.
+
+The consumer handles the full assignment flow:
+
+1. Receive a message from `payments.new`.
+2. Load the payment.
+3. Skip payments that are already `succeeded` or `failed`.
+4. Emulate gateway processing.
+5. Set payment status to `succeeded` or `failed`.
+6. Set `processed_at`.
+7. Send a webhook to `payment.webhook_url`.
+8. Commit the DB transaction after webhook success.
+
+If gateway processing or webhook sending raises, the message is republished to
+RabbitMQ retry queues. After 3 retry attempts it is published to DLQ
+`payments.failed`.
+
+The active payment statuses are exactly:
+
+- `pending`
+- `succeeded`
+- `failed`
+
+The cleanup migration converts old `processing` rows back to `pending` and
+recreates the PostgreSQL `payment_status` enum with only these three values.
+
+## Production Alternative
+
+A DB-backed webhook delivery table and a separate webhook worker are often a
+better production design when the system needs webhook audit history,
+independent retry, operational visibility, or decoupling client availability
+from the payment message lifecycle.
+
+That design is not active here because the assignment explicitly asks for one
+consumer to perform the full flow and because RabbitMQ retry/DLQ behavior is
+part of the evaluation criteria. In a real project, this tradeoff should be
+clarified with product and architecture stakeholders.
+
+## Tests
 
 ```bash
 python -m pip install -e ".[dev]"
-python -m pytest
+python -m pytest -q
 python -m ruff check .
 python -m ruff format --check .
 python -m mypy app
 ```
 
-## Примеры
-
-Создать платеж:
+## Example
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/payments \
@@ -69,49 +170,17 @@ curl -X POST http://localhost:8000/api/v1/payments \
   }'
 ```
 
-Получить платеж:
-
 ```bash
 curl http://localhost:8000/api/v1/payments/<payment_id> \
   -H "X-API-Key: change-me"
 ```
 
-## Переменные окружения
+## Environment
 
-| Имя | Значение по умолчанию | Назначение |
+| Name | Default | Purpose |
 | --- | --- | --- |
-| `API_KEY` | `change-me` | Ключ для заголовка `X-API-Key` |
-| `DATABASE_URL` | `postgresql+asyncpg://...` | DSN PostgreSQL |
-| `RABBITMQ_URL` | `amqp://guest:guest@rabbitmq:5672/` | DSN RabbitMQ |
-| `OUTBOX_POLL_INTERVAL_SECONDS` | `1` | Интервал опроса outbox |
-| `WEBHOOK_TIMEOUT_SECONDS` | `5` | Timeout HTTP-запроса webhook |
-| `WEBHOOK_WORKER_POLL_INTERVAL_SECONDS` | `1` | Интервал опроса webhook deliveries |
-| `WEBHOOK_WORKER_BATCH_SIZE` | `50` | Размер batch для webhook worker |
-| `WEBHOOK_MAX_ATTEMPTS` | `5` | Максимум попыток доставки webhook |
-| `WEBHOOK_RETRY_BASE_SECONDS` | `2` | Базовая задержка retry webhook |
-
-## Архитектура
-
-При создании платежа API открывает транзакцию, сохраняет строку в `payments` и строку
-в `outbox`. Фоновый publisher читает неопубликованные записи `outbox` через
-`FOR UPDATE SKIP LOCKED`, публикует событие в exchange `payments` с routing key
-`payments.new` и помечает запись как опубликованную.
-
-Consumer получает событие, проверяет платеж в БД и обрабатывает только статус
-`pending`. Он атомарно переводит платеж в `processing`, поэтому несколько consumer не
-должны обработать один платеж дважды. После эмуляции шлюза consumer записывает финальный
-статус, `processed_at` и создает запись в `webhook_deliveries`.
-
-Webhook worker отдельно читает due-записи `webhook_deliveries` через
-`FOR UPDATE SKIP LOCKED`, отправляет POST на `webhook_url` и помечает доставку как
-`delivered`. Если endpoint клиента недоступен, worker планирует повторную попытку с
-экспоненциальной задержкой. После исчерпания попыток доставка получает статус `failed`,
-но финальный статус платежа уже не зависит от доступности webhook endpoint.
-
-Технические ошибки обработки сообщения отправляются в retry-очереди
-`payments.retry.1`, `payments.retry.2`, `payments.retry.3` с TTL 2, 4 и 8 секунд.
-После истечения TTL RabbitMQ возвращает сообщение в `payments.new`. После третьей
-повторной попытки сообщение публикуется в DLQ `payments.failed`.
-
-Повторный `POST` с тем же `Idempotency-Key` и тем же payload возвращает существующий
-платеж. Если тот же ключ используется с другим payload, API возвращает `409 Conflict`.
+| `API_KEY` | `change-me` | API key for `X-API-Key` |
+| `DATABASE_URL` | `postgresql+asyncpg://...` | PostgreSQL DSN |
+| `RABBITMQ_URL` | `amqp://guest:guest@rabbitmq:5672/` | RabbitMQ DSN |
+| `OUTBOX_POLL_INTERVAL_SECONDS` | `1` | Outbox polling interval |
+| `WEBHOOK_TIMEOUT_SECONDS` | `5` | Webhook HTTP timeout |

@@ -66,64 +66,105 @@ def _message(headers):
 
 @pytest.mark.asyncio
 async def test_process_message_skips_when_payment_is_not_claimed(monkeypatch):
-    finalized = []
+    gateway_calls = []
 
-    async def fake_claim_payment(_payment_id):
+    async def fake_load_pending_payment(_session, _payment_id):
         return None
 
-    async def fake_finalize_payment(payment_id, status):
-        finalized.append((payment_id, status))
+    async def fake_process_payment():
+        gateway_calls.append("called")
+        return PaymentStatus.succeeded
 
-    monkeypatch.setattr(consumer, "_claim_payment", fake_claim_payment)
-    monkeypatch.setattr(consumer, "_finalize_payment", fake_finalize_payment)
+    monkeypatch.setattr(consumer, "_load_pending_payment", fake_load_pending_payment)
+    monkeypatch.setattr(consumer, "process_payment", fake_process_payment)
+    monkeypatch.setattr(consumer, "SessionLocal", _session_factory)
 
     await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
 
-    assert finalized == []
+    assert gateway_calls == []
 
 
 @pytest.mark.asyncio
-async def test_process_message_finalizes_claimed_payment(monkeypatch):
-    finalized = []
-    payment = object()
+async def test_process_message_finalizes_payment_and_sends_webhook(monkeypatch):
+    webhook_calls = []
+    payment = type("PaymentModel", (), {"status": PaymentStatus.pending, "processed_at": None})()
 
-    async def fake_claim_payment(_payment_id):
+    async def fake_load_pending_payment(_session, _payment_id):
         return payment
 
     async def fake_process_payment():
         return PaymentStatus.succeeded
 
-    async def fake_finalize_payment(payment_id, status):
-        finalized.append((str(payment_id), status))
+    async def fake_send_webhook(sent_payment):
+        webhook_calls.append(sent_payment)
 
-    monkeypatch.setattr(consumer, "_claim_payment", fake_claim_payment)
+    monkeypatch.setattr(consumer, "_load_pending_payment", fake_load_pending_payment)
     monkeypatch.setattr(consumer, "process_payment", fake_process_payment)
-    monkeypatch.setattr(consumer, "_finalize_payment", fake_finalize_payment)
+    monkeypatch.setattr(consumer, "send_webhook", fake_send_webhook)
+    monkeypatch.setattr(consumer, "SessionLocal", _session_factory)
 
     await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
 
-    assert finalized == [("00000000-0000-0000-0000-000000000001", PaymentStatus.succeeded)]
+    assert payment.status == PaymentStatus.succeeded
+    assert payment.processed_at is not None
+    assert webhook_calls == [payment]
 
 
 @pytest.mark.asyncio
-async def test_process_message_releases_claimed_payment_on_gateway_error(monkeypatch):
-    released = []
-    payment = object()
+async def test_process_message_propagates_gateway_error(monkeypatch):
+    payment = type("PaymentModel", (), {"status": PaymentStatus.pending, "processed_at": None})()
 
-    async def fake_claim_payment(_payment_id):
+    async def fake_load_pending_payment(_session, _payment_id):
         return payment
 
     async def fake_process_payment():
         raise RuntimeError("gateway unavailable")
 
-    async def fake_release_payment(payment_id):
-        released.append(str(payment_id))
-
-    monkeypatch.setattr(consumer, "_claim_payment", fake_claim_payment)
+    monkeypatch.setattr(consumer, "_load_pending_payment", fake_load_pending_payment)
     monkeypatch.setattr(consumer, "process_payment", fake_process_payment)
-    monkeypatch.setattr(consumer, "_release_payment", fake_release_payment)
+    monkeypatch.setattr(consumer, "SessionLocal", _session_factory)
 
     with pytest.raises(RuntimeError, match="gateway unavailable"):
         await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
 
-    assert released == ["00000000-0000-0000-0000-000000000001"]
+    assert payment.status == PaymentStatus.pending
+
+
+@pytest.mark.asyncio
+async def test_process_message_propagates_webhook_error(monkeypatch):
+    payment = type("PaymentModel", (), {"status": PaymentStatus.pending, "processed_at": None})()
+
+    async def fake_load_pending_payment(_session, _payment_id):
+        return payment
+
+    async def fake_process_payment():
+        return PaymentStatus.succeeded
+
+    async def fake_send_webhook(_payment):
+        raise RuntimeError("webhook unavailable")
+
+    monkeypatch.setattr(consumer, "_load_pending_payment", fake_load_pending_payment)
+    monkeypatch.setattr(consumer, "process_payment", fake_process_payment)
+    monkeypatch.setattr(consumer, "send_webhook", fake_send_webhook)
+    monkeypatch.setattr(consumer, "SessionLocal", _session_factory)
+
+    with pytest.raises(RuntimeError, match="webhook unavailable"):
+        await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
+
+
+def _session_factory():
+    return _FakeSession()
+
+
+class _FakeSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return None
+
+    def begin(self):
+        return self
+
+    async def flush(self):
+        return None

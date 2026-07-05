@@ -8,9 +8,7 @@ import pytest
 from app.models import PaymentCurrency, PaymentStatus
 from app.webhook import (
     build_webhook_payload,
-    mark_delivery_delivered,
-    mark_delivery_retry_or_failed,
-    send_webhook_with_retry,
+    send_webhook,
 )
 
 
@@ -32,7 +30,7 @@ def test_build_webhook_payload_serializes_payment():
 
 
 @pytest.mark.asyncio
-async def test_send_webhook_retries_until_success(monkeypatch):
+async def test_send_webhook_posts_payload(monkeypatch):
     calls = []
 
     class FakeAsyncClient:
@@ -47,24 +45,19 @@ async def test_send_webhook_retries_until_success(monkeypatch):
 
         async def post(self, url, json):
             calls.append((url, json))
-            if len(calls) == 1:
-                return _response(500, url)
             return _response(204, url)
 
-    async def fake_sleep(_delay):
-        return None
-
     monkeypatch.setattr("app.webhook.httpx.AsyncClient", FakeAsyncClient)
-    monkeypatch.setattr("app.webhook.asyncio.sleep", fake_sleep)
 
-    await send_webhook_with_retry(_payment(), attempts=2)
+    await send_webhook(_payment())
 
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert calls[0][0] == "https://example.com/webhook"
+    assert calls[0][1]["payment_id"]
 
 
 @pytest.mark.asyncio
-async def test_send_webhook_raises_after_all_attempts(monkeypatch):
+async def test_send_webhook_raises_for_http_error(monkeypatch):
     class FakeAsyncClient:
         def __init__(self, timeout):
             self.timeout = timeout
@@ -78,14 +71,10 @@ async def test_send_webhook_raises_after_all_attempts(monkeypatch):
         async def post(self, url, json):
             return _response(500, url)
 
-    async def fake_sleep(_delay):
-        return None
-
     monkeypatch.setattr("app.webhook.httpx.AsyncClient", FakeAsyncClient)
-    monkeypatch.setattr("app.webhook.asyncio.sleep", fake_sleep)
 
     with pytest.raises(httpx.HTTPStatusError):
-        await send_webhook_with_retry(_payment(), attempts=2)
+        await send_webhook(_payment())
 
 
 def _payment(status=PaymentStatus.pending):
@@ -108,55 +97,3 @@ def _payment(status=PaymentStatus.pending):
 
 def _response(status_code, url):
     return httpx.Response(status_code, request=httpx.Request("POST", url))
-
-
-def test_mark_delivery_delivered_updates_delivery_state():
-    delivery = _delivery()
-
-    mark_delivery_delivered(delivery)
-
-    assert delivery.status == "delivered"
-    assert delivery.attempts == 1
-    assert delivery.last_error is None
-    assert delivery.delivered_at is not None
-
-
-def test_mark_delivery_retry_or_failed_schedules_retry(monkeypatch):
-    delivery = _delivery()
-    monkeypatch.setattr("app.webhook.settings.webhook_max_attempts", 5)
-    monkeypatch.setattr("app.webhook.settings.webhook_retry_base_seconds", 2)
-
-    mark_delivery_retry_or_failed(delivery, RuntimeError("temporary error"))
-
-    assert delivery.status == "pending"
-    assert delivery.attempts == 1
-    assert delivery.last_error == "temporary error"
-    assert delivery.next_attempt_at > delivery.created_at
-
-
-def test_mark_delivery_retry_or_failed_marks_failed_after_max_attempts(monkeypatch):
-    delivery = _delivery(attempts=4)
-    monkeypatch.setattr("app.webhook.settings.webhook_max_attempts", 5)
-
-    mark_delivery_retry_or_failed(delivery, RuntimeError("permanent error"))
-
-    assert delivery.status == "failed"
-    assert delivery.attempts == 5
-    assert delivery.last_error == "permanent error"
-
-
-def _delivery(attempts=0):
-    now = datetime(2026, 6, 30, 10, 0, tzinfo=UTC)
-    return type(
-        "WebhookDeliveryModel",
-        (),
-        {
-            "attempts": attempts,
-            "status": "pending",
-            "last_error": None,
-            "created_at": now,
-            "updated_at": now,
-            "next_attempt_at": now,
-            "delivered_at": None,
-        },
-    )()

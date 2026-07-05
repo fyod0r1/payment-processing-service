@@ -16,4 +16,3 @@ async def test_require_api_key_rejects_invalid_key():
 
     assert exc_info.value.status_code == 401
     assert exc_info.value.detail == "Invalid API key"
-

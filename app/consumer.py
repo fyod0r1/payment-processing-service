@@ -5,20 +5,20 @@ from typing import Any
 
 from faststream import FastStream
 from faststream.rabbit import RabbitMessage
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import update
 
 from app.db import SessionLocal
 from app.gateway import process_payment
 from app.messaging import (
-    PAYMENTS_DLX,
     PAYMENTS_DLQ,
+    PAYMENTS_DLX,
     PAYMENTS_EXCHANGE,
     PAYMENTS_NEW_QUEUE,
     PAYMENTS_RETRY_EXCHANGE,
     broker,
 )
-from app.models import Payment, PaymentStatus
-from app.webhook import send_webhook_with_retry
+from app.models import Payment, PaymentStatus, WebhookDelivery
+from app.webhook import build_webhook_payload
 
 logger = logging.getLogger(__name__)
 app = FastStream(broker)
@@ -41,18 +41,74 @@ async def handle_dead_letter(event: dict[str, Any]) -> None:
 async def _process_message(event: dict[str, Any]) -> None:
     payment_id = uuid.UUID(event["payment_id"])
 
+    claimed = await _claim_payment(payment_id)
+    if claimed is None:
+        return
+
+    try:
+        status = await process_payment()
+    except Exception:
+        await _release_payment(payment_id)
+        raise
+
+    await _finalize_payment(payment_id, status)
+
+
+async def _claim_payment(payment_id: uuid.UUID) -> Payment | None:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            update(Payment)
+            .where(Payment.id == payment_id, Payment.status == PaymentStatus.pending)
+            .values(status=PaymentStatus.processing)
+            .returning(Payment)
+        )
+        payment = result.scalar_one_or_none()
+        await session.commit()
+
+    if payment is not None:
+        return payment
+
+    async with SessionLocal() as session:
+        existing = await session.get(Payment, payment_id)
+        if existing is None:
+            raise LookupError(f"Payment {payment_id} not found")
+        if existing.status == PaymentStatus.processing:
+            await _release_payment(payment_id)
+            raise RuntimeError(f"Payment {payment_id} processing was interrupted")
+        return None
+
+
+async def _release_payment(payment_id: uuid.UUID) -> None:
+    async with SessionLocal() as session:
+        await session.execute(
+            update(Payment)
+            .where(Payment.id == payment_id, Payment.status == PaymentStatus.processing)
+            .values(status=PaymentStatus.pending)
+        )
+        await session.commit()
+
+
+async def _finalize_payment(payment_id: uuid.UUID, status: PaymentStatus) -> None:
     async with SessionLocal() as session:
         payment = await session.get(Payment, payment_id)
         if payment is None:
             raise LookupError(f"Payment {payment_id} not found")
 
-        if payment.status == PaymentStatus.pending:
-            payment.status = await process_payment()
-            payment.processed_at = datetime.now(UTC)
-            await session.commit()
-            await session.refresh(payment)
+        if payment.status != PaymentStatus.processing:
+            return
 
-        await send_webhook_with_retry(payment)
+        payment.status = status
+        payment.processed_at = datetime.now(UTC)
+        await session.flush()
+
+        session.add(
+            WebhookDelivery(
+                payment_id=payment.id,
+                webhook_url=payment.webhook_url,
+                payload=build_webhook_payload(payment),
+            )
+        )
+        await session.commit()
 
 
 async def _retry_or_dead_letter(

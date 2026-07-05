@@ -8,8 +8,9 @@ Create Date: 2026-06-29 00:00:00.000000
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision: str = "202406290001"
 down_revision: str | None = None
@@ -19,7 +20,9 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     payment_status = postgresql.ENUM("pending", "succeeded", "failed", name="payment_status")
-    payment_currency = postgresql.ENUM("RUB", "USD", "EUR", name="payment_currency", create_type=True)
+    payment_currency = postgresql.ENUM(
+        "RUB", "USD", "EUR", name="payment_currency", create_type=True
+    )
 
     op.create_table(
         "payments",
@@ -31,7 +34,9 @@ def upgrade() -> None:
         sa.Column("status", payment_status, nullable=False),
         sa.Column("idempotency_key", sa.String(length=255), nullable=False),
         sa.Column("webhook_url", sa.String(length=2048), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False
+        ),
         sa.Column("processed_at", sa.DateTime(timezone=True), nullable=True),
         sa.UniqueConstraint("idempotency_key", name="uq_payments_idempotency_key"),
     )
@@ -42,7 +47,9 @@ def upgrade() -> None:
         sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
         sa.Column("event_type", sa.String(length=128), nullable=False),
         sa.Column("payload", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False
+        ),
         sa.Column("published_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("attempts", sa.Integer(), server_default="0", nullable=False),
         sa.Column("last_error", sa.Text(), nullable=True),

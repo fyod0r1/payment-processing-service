@@ -24,4 +24,3 @@ async def test_process_payment_returns_failed_for_gateway_decline(monkeypatch):
 
 async def _noop():
     return None
-

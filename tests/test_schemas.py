@@ -70,4 +70,3 @@ def test_payment_detail_reads_metadata_from_model_attribute_alias():
 
     assert detail.metadata == {"source": "test"}
     assert detail.model_dump(mode="json")["metadata"] == {"source": "test"}
-

@@ -56,5 +56,20 @@ services:
       rabbitmq:
         condition: service_healthy
 
+  webhook-worker:
+    build: .
+    command: python -m app.webhook_worker
+    environment:
+      DATABASE_URL: postgresql+asyncpg://payments:payments@postgres:5432/payments
+      WEBHOOK_WORKER_POLL_INTERVAL_SECONDS: 1
+      WEBHOOK_WORKER_BATCH_SIZE: 50
+      WEBHOOK_MAX_ATTEMPTS: 5
+      WEBHOOK_RETRY_BASE_SECONDS: 2
+    depends_on:
+      api:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+
 volumes:
   postgres_data:

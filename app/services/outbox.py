@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from datetime import UTC, datetime
+from typing import Any, cast
 
 from sqlalchemy import select
 
@@ -56,5 +57,4 @@ async def run_outbox_publisher(stop_event: asyncio.Event) -> None:
             except TimeoutError:
                 pass
     finally:
-        await broker.close()
-
+        await cast(Any, broker).close()

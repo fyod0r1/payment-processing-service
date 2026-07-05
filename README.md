@@ -12,7 +12,8 @@ RabbitMQ и FastStream.
 - Outbox pattern: платеж и событие создаются в одной транзакции, отдельный publisher
   доставляет событие в RabbitMQ.
 - Consumer обрабатывает очередь `payments.new`, эмулирует платежный шлюз, обновляет БД
-  и отправляет webhook.
+  и создает запись доставки webhook.
+- Отдельный webhook worker доставляет webhook, хранит попытки и финальный статус доставки.
 - Retry с экспоненциальной задержкой и DLQ `payments.failed` после 3 неуспешных попыток.
 
 ## Запуск
@@ -31,6 +32,9 @@ PostgreSQL доступен с хоста на `localhost:5433`, внутри co
 ```bash
 python -m pip install -e ".[dev]"
 python -m pytest
+python -m ruff check .
+python -m ruff format --check .
+python -m mypy app
 ```
 
 ## Примеры
@@ -67,6 +71,10 @@ curl http://localhost:8000/api/v1/payments/<payment_id> \
 | `RABBITMQ_URL` | `amqp://guest:guest@rabbitmq:5672/` | DSN RabbitMQ |
 | `OUTBOX_POLL_INTERVAL_SECONDS` | `1` | Интервал опроса outbox |
 | `WEBHOOK_TIMEOUT_SECONDS` | `5` | Timeout HTTP-запроса webhook |
+| `WEBHOOK_WORKER_POLL_INTERVAL_SECONDS` | `1` | Интервал опроса webhook deliveries |
+| `WEBHOOK_WORKER_BATCH_SIZE` | `50` | Размер batch для webhook worker |
+| `WEBHOOK_MAX_ATTEMPTS` | `5` | Максимум попыток доставки webhook |
+| `WEBHOOK_RETRY_BASE_SECONDS` | `2` | Базовая задержка retry webhook |
 
 ## Архитектура
 
@@ -76,10 +84,20 @@ curl http://localhost:8000/api/v1/payments/<payment_id> \
 `payments.new` и помечает запись как опубликованную.
 
 Consumer получает событие, проверяет платеж в БД и обрабатывает только статус
-`pending`. Это делает обработчик идемпотентным к повторной доставке. После эмуляции
-шлюза он записывает финальный статус и `processed_at`, затем отправляет webhook.
+`pending`. Он атомарно переводит платеж в `processing`, поэтому несколько consumer не
+должны обработать один платеж дважды. После эмуляции шлюза consumer записывает финальный
+статус, `processed_at` и создает запись в `webhook_deliveries`.
+
+Webhook worker отдельно читает due-записи `webhook_deliveries` через
+`FOR UPDATE SKIP LOCKED`, отправляет POST на `webhook_url` и помечает доставку как
+`delivered`. Если endpoint клиента недоступен, worker планирует повторную попытку с
+экспоненциальной задержкой. После исчерпания попыток доставка получает статус `failed`,
+но финальный статус платежа уже не зависит от доступности webhook endpoint.
 
 Технические ошибки обработки сообщения отправляются в retry-очереди
 `payments.retry.1`, `payments.retry.2`, `payments.retry.3` с TTL 2, 4 и 8 секунд.
 После истечения TTL RabbitMQ возвращает сообщение в `payments.new`. После третьей
 повторной попытки сообщение публикуется в DLQ `payments.failed`.
+
+Повторный `POST` с тем же `Idempotency-Key` и тем же payload возвращает существующий
+платеж. Если тот же ключ используется с другим payload, API возвращает `409 Conflict`.

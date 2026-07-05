@@ -146,6 +146,8 @@ clarified with product and architecture stakeholders.
 
 ## Tests
 
+Fast local checks:
+
 ```bash
 python -m pip install -e ".[dev]"
 python -m pytest -q
@@ -153,6 +155,102 @@ python -m ruff check .
 python -m ruff format --check .
 python -m mypy app
 ```
+
+The default pytest run is safe for local development and CI without external
+services. Integration and e2e tests are opt-in so they do not accidentally touch
+shared infrastructure.
+
+Integration tests for PostgreSQL and RabbitMQ:
+
+```bash
+docker compose up -d postgres rabbitmq
+
+$env:RUN_INTEGRATION_TESTS = "1"
+$env:TEST_DATABASE_URL = "postgresql+asyncpg://payments:payments@localhost:5433/payments"
+$env:TEST_RABBITMQ_URL = "amqp://guest:guest@localhost:5672/"
+python -m pytest -q -m integration
+```
+
+What they cover:
+
+- creating a payment in real PostgreSQL;
+- writing the matching outbox event;
+- returning the existing payment for the same idempotency key and payload;
+- returning `409` behavior for the same idempotency key and different payload;
+- declaring and passively inspecting the RabbitMQ topology.
+
+End-to-end compose test:
+
+```bash
+docker compose up -d --build
+
+$env:RUN_E2E_TESTS = "1"
+$env:E2E_API_URL = "http://localhost:8000"
+$env:E2E_API_KEY = "change-me"
+$env:E2E_WEBHOOK_HOST_FOR_CONTAINERS = "host.docker.internal"
+python -m pytest -q -m e2e
+```
+
+What it covers:
+
+- create payment through the public HTTP API;
+- receive webhook in a local test HTTP server;
+- verify webhook payload matches the final `GET /payments/{payment_id}` state.
+
+The integration/e2e tests are designed to be safe for pre-deploy checks when
+they point at disposable test infrastructure. They create unique payments and
+clean up their own PostgreSQL rows where practical. They should not be pointed
+at a production database.
+
+Unit tests also cover corner cases around:
+
+- idempotency hash compatibility and conflict handling;
+- `IntegrityError` race handling;
+- outbox publish success and broker failure;
+- retry header defaults and DLQ payloads;
+- skipping already-final payments;
+- missing payment messages;
+- webhook failure propagation.
+
+## Load Testing
+
+A lightweight load script is available at `scripts/load_test.py`. It starts a
+local webhook sink by default, sends concurrent `POST /api/v1/payments`
+requests, records acceptance latency, and can poll created payments until they
+reach a final status.
+
+Example:
+
+```bash
+docker compose up -d --build
+
+python scripts/load_test.py `
+  --api-url http://localhost:8000 `
+  --api-key change-me `
+  --requests 20 `
+  --concurrency 5 `
+  --poll-final `
+  --poll-timeout-seconds 120
+```
+
+Latest local run on this development machine:
+
+```text
+requests=20
+concurrency=5
+status_counts={"202": 20}
+latency_ms_min=15.81
+latency_ms_avg=67.06
+latency_ms_p50=41.47
+latency_ms_p95=177.02
+latency_ms_max=192.01
+final_status_counts={"failed": 1, "missing": 0, "pending": 0, "succeeded": 19}
+webhooks_received=20
+```
+
+Interpretation: the API accepted all requests quickly because it only commits
+the payment and outbox rows on the request path. Gateway emulation and webhook
+delivery happened asynchronously in the consumer.
 
 ## Example
 

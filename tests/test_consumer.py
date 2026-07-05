@@ -60,6 +60,25 @@ async def test_retry_or_dead_letter_publishes_to_dlq_after_three_retries(monkeyp
     }
 
 
+@pytest.mark.asyncio
+async def test_retry_or_dead_letter_starts_retry_when_header_is_missing(monkeypatch):
+    published = []
+
+    async def fake_publish(payload, **kwargs):
+        published.append((payload, kwargs))
+
+    monkeypatch.setattr(consumer.broker, "publish", fake_publish)
+
+    await consumer._retry_or_dead_letter(
+        {"payment_id": "payment-1"},
+        _message(headers={}),
+        RuntimeError("temporary error"),
+    )
+
+    assert published[0][1]["routing_key"] == "payments.retry.1"
+    assert published[0][1]["headers"] == {"retry_attempt": 1}
+
+
 def _message(headers):
     return type("Message", (), {"headers": headers})()
 
@@ -152,6 +171,27 @@ async def test_process_message_propagates_webhook_error(monkeypatch):
         await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
 
 
+@pytest.mark.asyncio
+async def test_load_pending_payment_returns_none_for_final_payment():
+    payment = type("PaymentModel", (), {"status": PaymentStatus.succeeded})()
+
+    loaded = await consumer._load_pending_payment(
+        _FakeSelectSession(payment),
+        "00000000-0000-0000-0000-000000000001",
+    )
+
+    assert loaded is None
+
+
+@pytest.mark.asyncio
+async def test_load_pending_payment_raises_for_missing_payment():
+    with pytest.raises(LookupError, match="not found"):
+        await consumer._load_pending_payment(
+            _FakeSelectSession(None),
+            "00000000-0000-0000-0000-000000000001",
+        )
+
+
 def _session_factory():
     return _FakeSession()
 
@@ -168,3 +208,19 @@ class _FakeSession:
 
     async def flush(self):
         return None
+
+
+class _FakeSelectSession:
+    def __init__(self, payment):
+        self.payment = payment
+
+    async def execute(self, _statement):
+        return _FakeSelectResult(self.payment)
+
+
+class _FakeSelectResult:
+    def __init__(self, payment):
+        self.payment = payment
+
+    def scalar_one_or_none(self):
+        return self.payment

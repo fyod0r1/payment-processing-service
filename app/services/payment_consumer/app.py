@@ -5,10 +5,7 @@ from typing import Any
 
 from faststream import FastStream
 from faststream.rabbit import RabbitMessage
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db import SessionLocal
 from app.gateway import process_payment
 from app.messaging import (
     PAYMENTS_DLQ,
@@ -18,7 +15,8 @@ from app.messaging import (
     PAYMENTS_RETRY_EXCHANGE,
     broker,
 )
-from app.models import Payment, PaymentStatus
+from app.models import Payment
+from app.unit_of_work import SqlAlchemyUnitOfWork, UnitOfWork
 from app.webhook import send_webhook
 
 logger = logging.getLogger(__name__)
@@ -42,35 +40,27 @@ async def handle_dead_letter(event: dict[str, Any]) -> None:
 async def _process_message(event: dict[str, Any]) -> None:
     payment_id = uuid.UUID(event["payment_id"])
 
-    async with SessionLocal() as session:
-        async with session.begin():
-            payment = await _load_pending_payment(session, payment_id)
-            if payment is None:
-                return
+    async with SqlAlchemyUnitOfWork() as uow:
+        payment = await _load_pending_payment(uow, payment_id)
+        if payment is None:
+            return
 
-            payment.status = await process_payment()
-            payment.processed_at = datetime.now(UTC)
-            await session.flush()
+        payment.status = await process_payment()
+        payment.processed_at = datetime.now(UTC)
+        await uow.flush()
 
-            # The assignment asks one consumer to run the full flow, including webhook sending.
-            # A separate delivery table/worker is a production option when audit and independent
-            # retry of client notifications are required.
-            await send_webhook(payment)
+        # The assignment asks one consumer to run the full flow, including webhook sending.
+        # A separate delivery table/worker is a production option when audit and independent
+        # retry of client notifications are required.
+        await send_webhook(payment)
+        await uow.commit()
 
 
 async def _load_pending_payment(
-    session: AsyncSession,
+    uow: UnitOfWork,
     payment_id: uuid.UUID,
 ) -> Payment | None:
-    result = await session.execute(
-        select(Payment).where(Payment.id == payment_id).with_for_update()
-    )
-    payment = result.scalar_one_or_none()
-    if payment is None:
-        raise LookupError(f"Payment {payment_id} not found")
-    if payment.status != PaymentStatus.pending:
-        return None
-    return payment
+    return await uow.payments.get_pending_for_update(payment_id)
 
 
 async def _retry_or_dead_letter(

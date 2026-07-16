@@ -14,7 +14,7 @@ async def test_publish_outbox_batch_marks_message_published(monkeypatch):
     async def fake_publish(payload, **kwargs):
         published.append((payload, kwargs))
 
-    monkeypatch.setattr(outbox, "SessionLocal", lambda: session)
+    monkeypatch.setattr(outbox, "SqlAlchemyUnitOfWork", lambda: session)
     monkeypatch.setattr(outbox.broker, "publish", fake_publish)
 
     processed = await outbox.publish_outbox_batch()
@@ -37,7 +37,7 @@ async def test_publish_outbox_batch_keeps_unpublished_on_broker_error(monkeypatc
     async def fake_publish(_payload, **_kwargs):
         raise RuntimeError("rabbit unavailable")
 
-    monkeypatch.setattr(outbox, "SessionLocal", lambda: session)
+    monkeypatch.setattr(outbox, "SqlAlchemyUnitOfWork", lambda: session)
     monkeypatch.setattr(outbox.broker, "publish", fake_publish)
 
     processed = await outbox.publish_outbox_batch()
@@ -66,6 +66,7 @@ def _message():
 
 class _FakeOutboxSession:
     def __init__(self, messages):
+        self.outbox = self
         self.messages = messages
         self.committed = False
 
@@ -75,16 +76,8 @@ class _FakeOutboxSession:
     async def __aexit__(self, exc_type, exc, tb):
         return None
 
-    async def execute(self, _statement):
-        return _FakeResult(self.messages)
+    async def list_unpublished_for_publish(self, _limit):
+        return self.messages
 
     async def commit(self):
         self.committed = True
-
-
-class _FakeResult:
-    def __init__(self, messages):
-        self.messages = messages
-
-    def scalars(self):
-        return self.messages

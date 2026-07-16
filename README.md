@@ -102,6 +102,20 @@ Compatibility wrappers remain for older imports:
 Shared code lives in `app.models`, `app.schemas`, `app.db`, `app.config`,
 `app.messaging`, `app.topology`, and domain services under `app.services`.
 
+Database access is isolated behind an explicit persistence layer:
+
+- `app.repositories` - query and persistence operations for payments and outbox
+  messages.
+- `app.unit_of_work.UnitOfWork` - transaction boundary used by application
+  services.
+- `app.unit_of_work.SqlAlchemyUnitOfWork` - SQLAlchemy-backed implementation
+  used by FastAPI handlers, the outbox publisher, and the RabbitMQ consumer.
+
+Application services depend on the unit-of-work interface instead of directly
+depending on `AsyncSession`, `select()`, or `SessionLocal`. This keeps SQLAlchemy
+specifics at the infrastructure boundary and lets unit tests exercise business
+scenarios through fake repositories/unit-of-work objects.
+
 ## Architecture
 
 On payment creation, the API stores a `payments` row and an `outbox` row in the

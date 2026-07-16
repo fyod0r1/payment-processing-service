@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.models import OutboxMessage, Payment, PaymentCurrency, PaymentStatus
 from app.schemas import PaymentCreate
 from app.services.payments import IdempotencyConflictError, create_payment
+from app.unit_of_work import SqlAlchemyUnitOfWork
 
 pytestmark = pytest.mark.integration
 
@@ -31,9 +32,12 @@ async def test_create_payment_persists_payment_and_outbox_event_in_postgres():
     payment_id = None
 
     try:
-        async with session_factory() as session:
-            payment = await create_payment(session, payload, idempotency_key)
-            payment_id = payment.id
+        payment = await create_payment(
+            SqlAlchemyUnitOfWork(session_factory),
+            payload,
+            idempotency_key,
+        )
+        payment_id = payment.id
 
         async with session_factory() as session:
             stored_payment = await session.get(Payment, payment_id)
@@ -51,17 +55,19 @@ async def test_create_payment_persists_payment_and_outbox_event_in_postgres():
             assert outbox_message.event_type == "payment.created"
             assert outbox_message.published_at is None
 
-        async with session_factory() as session:
-            same_payment = await create_payment(session, payload, idempotency_key)
-            assert same_payment.id == payment_id
+        same_payment = await create_payment(
+            SqlAlchemyUnitOfWork(session_factory),
+            payload,
+            idempotency_key,
+        )
+        assert same_payment.id == payment_id
 
-        async with session_factory() as session:
-            with pytest.raises(IdempotencyConflictError):
-                await create_payment(
-                    session,
-                    _payment_create(description="Different payload"),
-                    idempotency_key,
-                )
+        with pytest.raises(IdempotencyConflictError):
+            await create_payment(
+                SqlAlchemyUnitOfWork(session_factory),
+                _payment_create(description="Different payload"),
+                idempotency_key,
+            )
     finally:
         if payment_id is not None:
             async with session_factory() as session:

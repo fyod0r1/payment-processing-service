@@ -3,9 +3,8 @@ from decimal import Decimal
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.models import PaymentCurrency
+from app.models import PaymentCurrency, PaymentStatus
 from app.schemas import PaymentCreate
-from app.services import payments
 from app.services.payments import (
     IdempotencyConflictError,
     build_payment_request_hash,
@@ -32,14 +31,7 @@ async def test_create_payment_returns_existing_for_same_idempotency_payload(monk
     payload = _payment_create()
     existing = type("PaymentModel", (), {"request_hash": build_payment_request_hash(payload)})()
 
-    async def fake_get_payment_by_idempotency_key(_session, _key):
-        return existing
-
-    monkeypatch.setattr(
-        payments, "get_payment_by_idempotency_key", fake_get_payment_by_idempotency_key
-    )
-
-    assert await create_payment(object(), payload, "key-1") is existing
+    assert await create_payment(_FakeUnitOfWork(existing=existing), payload, "key-1") is existing
 
 
 @pytest.mark.asyncio
@@ -47,14 +39,7 @@ async def test_create_payment_allows_existing_without_request_hash(monkeypatch):
     payload = _payment_create()
     existing = type("PaymentModel", (), {"request_hash": None})()
 
-    async def fake_get_payment_by_idempotency_key(_session, _key):
-        return existing
-
-    monkeypatch.setattr(
-        payments, "get_payment_by_idempotency_key", fake_get_payment_by_idempotency_key
-    )
-
-    assert await create_payment(object(), payload, "key-1") is existing
+    assert await create_payment(_FakeUnitOfWork(existing=existing), payload, "key-1") is existing
 
 
 @pytest.mark.asyncio
@@ -63,38 +48,21 @@ async def test_create_payment_rejects_reused_idempotency_key_with_different_payl
     changed = _payment_create(description="Changed")
     existing = type("PaymentModel", (), {"request_hash": build_payment_request_hash(original)})()
 
-    async def fake_get_payment_by_idempotency_key(_session, _key):
-        return existing
-
-    monkeypatch.setattr(
-        payments, "get_payment_by_idempotency_key", fake_get_payment_by_idempotency_key
-    )
-
     with pytest.raises(IdempotencyConflictError):
-        await create_payment(object(), changed, "key-1")
+        await create_payment(_FakeUnitOfWork(existing=existing), changed, "key-1")
 
 
 @pytest.mark.asyncio
 async def test_create_payment_reraises_integrity_error_when_existing_payment_is_missing(
     monkeypatch,
 ):
-    calls = 0
-
-    async def fake_get_payment_by_idempotency_key(_session, _key):
-        nonlocal calls
-        calls += 1
-        return None
-
-    monkeypatch.setattr(
-        payments, "get_payment_by_idempotency_key", fake_get_payment_by_idempotency_key
-    )
-    session = _IntegrityErrorSession()
+    uow = _FakeUnitOfWork(existing=None, flush_error=IntegrityError("insert payment", {}, None))
 
     with pytest.raises(IntegrityError):
-        await create_payment(session, _payment_create(), "key-1")
+        await create_payment(uow, _payment_create(), "key-1")
 
-    assert calls == 2
-    assert session.rolled_back is True
+    assert uow.payments.idempotency_key_calls == 2
+    assert uow.rolled_back is True
 
 
 def _payment_create(**overrides):
@@ -109,15 +77,54 @@ def _payment_create(**overrides):
     return PaymentCreate(**data)
 
 
-class _IntegrityErrorSession:
-    def __init__(self):
+class _FakeUnitOfWork:
+    def __init__(self, existing=None, flush_error=None):
+        self.payments = _FakePaymentRepository(existing)
+        self.outbox = _FakeOutboxRepository()
+        self.flush_error = flush_error
         self.rolled_back = False
+        self.committed = False
+        self.refreshed = False
 
-    def add(self, _model):
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
         return None
 
     async def flush(self):
-        raise IntegrityError("insert payment", {}, RuntimeError("duplicate"))
+        if self.flush_error is not None:
+            raise self.flush_error
+
+    async def commit(self):
+        self.committed = True
 
     async def rollback(self):
         self.rolled_back = True
+
+    async def refresh(self, _instance):
+        self.refreshed = True
+
+
+class _FakePaymentRepository:
+    def __init__(self, existing):
+        self.existing = existing
+        self.added = []
+        self.idempotency_key_calls = 0
+
+    async def get_by_idempotency_key(self, _key):
+        self.idempotency_key_calls += 1
+        return self.existing
+
+    def add(self, payment):
+        payment.id = "payment-1"
+        payment.status = PaymentStatus.pending
+        self.added.append(payment)
+
+
+class _FakeOutboxRepository:
+    def __init__(self):
+        self.created_payment_ids = []
+
+    def add_payment_created(self, payment_id):
+        self.created_payment_ids.append(payment_id)

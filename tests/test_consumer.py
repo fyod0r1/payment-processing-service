@@ -87,7 +87,7 @@ def _message(headers):
 async def test_process_message_skips_when_payment_is_not_claimed(monkeypatch):
     gateway_calls = []
 
-    async def fake_load_pending_payment(_session, _payment_id):
+    async def fake_load_pending_payment(_uow, _payment_id):
         return None
 
     async def fake_process_payment():
@@ -96,7 +96,7 @@ async def test_process_message_skips_when_payment_is_not_claimed(monkeypatch):
 
     monkeypatch.setattr(consumer, "_load_pending_payment", fake_load_pending_payment)
     monkeypatch.setattr(consumer, "process_payment", fake_process_payment)
-    monkeypatch.setattr(consumer, "SessionLocal", _session_factory)
+    monkeypatch.setattr(consumer, "SqlAlchemyUnitOfWork", _unit_of_work_factory)
 
     await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
 
@@ -108,7 +108,7 @@ async def test_process_message_finalizes_payment_and_sends_webhook(monkeypatch):
     webhook_calls = []
     payment = type("PaymentModel", (), {"status": PaymentStatus.pending, "processed_at": None})()
 
-    async def fake_load_pending_payment(_session, _payment_id):
+    async def fake_load_pending_payment(_uow, _payment_id):
         return payment
 
     async def fake_process_payment():
@@ -120,7 +120,7 @@ async def test_process_message_finalizes_payment_and_sends_webhook(monkeypatch):
     monkeypatch.setattr(consumer, "_load_pending_payment", fake_load_pending_payment)
     monkeypatch.setattr(consumer, "process_payment", fake_process_payment)
     monkeypatch.setattr(consumer, "send_webhook", fake_send_webhook)
-    monkeypatch.setattr(consumer, "SessionLocal", _session_factory)
+    monkeypatch.setattr(consumer, "SqlAlchemyUnitOfWork", _unit_of_work_factory)
 
     await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
 
@@ -133,7 +133,7 @@ async def test_process_message_finalizes_payment_and_sends_webhook(monkeypatch):
 async def test_process_message_propagates_gateway_error(monkeypatch):
     payment = type("PaymentModel", (), {"status": PaymentStatus.pending, "processed_at": None})()
 
-    async def fake_load_pending_payment(_session, _payment_id):
+    async def fake_load_pending_payment(_uow, _payment_id):
         return payment
 
     async def fake_process_payment():
@@ -141,7 +141,7 @@ async def test_process_message_propagates_gateway_error(monkeypatch):
 
     monkeypatch.setattr(consumer, "_load_pending_payment", fake_load_pending_payment)
     monkeypatch.setattr(consumer, "process_payment", fake_process_payment)
-    monkeypatch.setattr(consumer, "SessionLocal", _session_factory)
+    monkeypatch.setattr(consumer, "SqlAlchemyUnitOfWork", _unit_of_work_factory)
 
     with pytest.raises(RuntimeError, match="gateway unavailable"):
         await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
@@ -153,7 +153,7 @@ async def test_process_message_propagates_gateway_error(monkeypatch):
 async def test_process_message_propagates_webhook_error(monkeypatch):
     payment = type("PaymentModel", (), {"status": PaymentStatus.pending, "processed_at": None})()
 
-    async def fake_load_pending_payment(_session, _payment_id):
+    async def fake_load_pending_payment(_uow, _payment_id):
         return payment
 
     async def fake_process_payment():
@@ -165,7 +165,7 @@ async def test_process_message_propagates_webhook_error(monkeypatch):
     monkeypatch.setattr(consumer, "_load_pending_payment", fake_load_pending_payment)
     monkeypatch.setattr(consumer, "process_payment", fake_process_payment)
     monkeypatch.setattr(consumer, "send_webhook", fake_send_webhook)
-    monkeypatch.setattr(consumer, "SessionLocal", _session_factory)
+    monkeypatch.setattr(consumer, "SqlAlchemyUnitOfWork", _unit_of_work_factory)
 
     with pytest.raises(RuntimeError, match="webhook unavailable"):
         await consumer._process_message({"payment_id": "00000000-0000-0000-0000-000000000001"})
@@ -176,7 +176,7 @@ async def test_load_pending_payment_returns_none_for_final_payment():
     payment = type("PaymentModel", (), {"status": PaymentStatus.succeeded})()
 
     loaded = await consumer._load_pending_payment(
-        _FakeSelectSession(payment),
+        _FakeUnitOfWork(payment),
         "00000000-0000-0000-0000-000000000001",
     )
 
@@ -187,40 +187,40 @@ async def test_load_pending_payment_returns_none_for_final_payment():
 async def test_load_pending_payment_raises_for_missing_payment():
     with pytest.raises(LookupError, match="not found"):
         await consumer._load_pending_payment(
-            _FakeSelectSession(None),
+            _FakeUnitOfWork(None),
             "00000000-0000-0000-0000-000000000001",
         )
 
 
-def _session_factory():
-    return _FakeSession()
+def _unit_of_work_factory():
+    return _FakeUnitOfWork()
 
 
-class _FakeSession:
+class _FakeUnitOfWork:
+    def __init__(self, payment=None):
+        self.payments = _FakePaymentRepository(payment)
+        self.committed = False
+
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
         return None
 
-    def begin(self):
-        return self
-
     async def flush(self):
         return None
 
+    async def commit(self):
+        self.committed = True
 
-class _FakeSelectSession:
+
+class _FakePaymentRepository:
     def __init__(self, payment):
         self.payment = payment
 
-    async def execute(self, _statement):
-        return _FakeSelectResult(self.payment)
-
-
-class _FakeSelectResult:
-    def __init__(self, payment):
-        self.payment = payment
-
-    def scalar_one_or_none(self):
+    async def get_pending_for_update(self, payment_id):
+        if self.payment is None:
+            raise LookupError(f"Payment {payment_id} not found")
+        if self.payment.status != PaymentStatus.pending:
+            return None
         return self.payment

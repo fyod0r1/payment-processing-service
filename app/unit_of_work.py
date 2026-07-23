@@ -4,12 +4,19 @@ from typing import Protocol, Self
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import SessionLocal
-from app.repositories import OutboxRepository, PaymentRepository
+from app.repositories import (
+    OutboxRepository,
+    OutboxRepositoryProtocol,
+    PaymentRepository,
+    PaymentRepositoryProtocol,
+)
 
 
 class UnitOfWork(Protocol):
-    payments: PaymentRepository
-    outbox: OutboxRepository
+    """Application transaction boundary exposing repository contracts."""
+
+    payments: PaymentRepositoryProtocol
+    outbox: OutboxRepositoryProtocol
 
     async def __aenter__(self) -> Self: ...
 
@@ -30,6 +37,16 @@ class UnitOfWork(Protocol):
 
 
 class SqlAlchemyUnitOfWork:
+    """SQLAlchemy session-backed unit of work.
+
+    The unit of work owns the session lifecycle and transaction controls.
+    Repositories created inside it share the same session but do not commit,
+    rollback, or close it themselves.
+    """
+
+    payments: PaymentRepositoryProtocol
+    outbox: OutboxRepositoryProtocol
+
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession] = SessionLocal,

@@ -111,6 +111,24 @@ Database access is isolated behind an explicit persistence layer:
 - `app.unit_of_work.SqlAlchemyUnitOfWork` - SQLAlchemy-backed implementation
   used by FastAPI handlers, the outbox publisher, and the RabbitMQ consumer.
 
+Repository boundaries:
+
+- repositories encapsulate SQLAlchemy query details and add ORM objects to the
+  current session;
+- repositories do not commit, rollback, close sessions, publish RabbitMQ
+  messages, call webhooks, or decide business flow;
+- repository methods are named for use cases the application needs, such as
+  `get_by_idempotency_key`, `get_pending_for_update`, and
+  `list_unpublished_for_publish`, instead of exposing raw `select()` builders.
+
+Unit-of-work boundaries:
+
+- the unit of work owns the session lifecycle and transaction controls;
+- all repositories exposed by one unit of work share the same session, so a
+  payment row and its outbox row can be persisted atomically;
+- application services decide when to `flush`, `commit`, `rollback`, and
+  `refresh`, while the SQLAlchemy implementation performs those operations.
+
 Application services depend on the unit-of-work interface instead of directly
 depending on `AsyncSession`, `select()`, or `SessionLocal`. This keeps SQLAlchemy
 specifics at the infrastructure boundary and lets unit tests exercise business
